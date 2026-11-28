@@ -39,6 +39,7 @@ from xlite._C import AttnDSA, AttnMetaV2, AttnMHA, AttnMLA, Runtime, ScoringFunc
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.ops.rotary_embedding import AscendRotaryEmbedding
+from vllm_ascend.utils import get_pcp_profile_num_tokens
 from vllm_ascend.xlite.utils import (
     _DUMMY_TENSOR,
     WeightGetterConfig,
@@ -645,6 +646,16 @@ class DeepseekV32XliteModel(DeepseekV3XliteModel):
         index_types: list[str] = list(map(lambda x: str(x).lower(), getattr(hf_config, "indexer_types", []) or []))
         xlite_config.index_full_mask = list(map(lambda x: x.startswith("full"), index_types))[: xlite_config.n_layers]
         xlite_config.pcp_size = self.vllm_config.parallel_config.prefill_context_parallel_size
+        if xlite_config.pcp_size > 1 and self.full_mode:
+            # Size xlite's pool for the runner's local PCP budget, including
+            # replicated decode, dual-chunk padding and prefill graph capacity.
+            max_m = get_pcp_profile_num_tokens(
+                self.vllm_config,
+                self.vllm_config.scheduler_config.max_num_batched_tokens,
+                xlite_config.max_batch_size,
+            )
+            tp_size = xlite_config.def_tp_size
+            xlite_config.max_m = (max_m + tp_size - 1) // tp_size * tp_size
         xlite_config.enable_pcp_embedding_lmhead_weight_sharding = (
             get_ascend_config().enable_pcp_embedding_lmhead_weight_sharding
         )
