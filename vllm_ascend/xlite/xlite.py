@@ -645,6 +645,9 @@ class DeepseekV32XliteModel(DeepseekV3XliteModel):
         index_types: list[str] = list(map(lambda x: str(x).lower(), getattr(hf_config, "indexer_types", []) or []))
         xlite_config.index_full_mask = list(map(lambda x: x.startswith("full"), index_types))[: xlite_config.n_layers]
         xlite_config.pcp_size = self.vllm_config.parallel_config.prefill_context_parallel_size
+        xlite_config.enable_pcp_embedding_lmhead_weight_sharding = (
+            get_ascend_config().enable_pcp_embedding_lmhead_weight_sharding
+        )
 
     def _build_model(self) -> None:
         super()._build_model()
