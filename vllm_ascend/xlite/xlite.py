@@ -38,6 +38,7 @@ from xlite._C import AttnDSA, AttnMetaV2, AttnMHA, AttnMLA, Runtime, ScoringFunc
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.attention.utils import has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import AscendRotaryEmbedding
 from vllm_ascend.utils import get_pcp_profile_num_tokens
 from vllm_ascend.xlite.utils import (
@@ -954,6 +955,10 @@ class XliteWrapper:
             xlite_attn_metadata.block_tables = [common.block_table_tensor]
             if self.pcp_size > 1:
                 xlite_attn_metadata.pcp_token_capacity = common.pcp_context.local_num_tokens
+                xlite_attn_metadata.pcp_replicated_batch = (
+                    not self.adapter_xlite_model.vllm_config.parallel_config.pcp_shard_decode_requests
+                    and not has_requests_to_run_as_prefill(common.pcp_context.global_batch)
+                )
 
         # under DP, `num_tokens` is the max number of tokens across all DP ranks for data alignment
         h = self.hidden_states[:num_tokens]
