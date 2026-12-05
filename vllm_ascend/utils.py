@@ -1460,6 +1460,10 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
     if not is_context_moe_model:
         return True
 
+    if ascend_config.xlite_graph_config.enabled:
+        # Xlite's MoE collectives require equal token capacities across DP ranks.
+        return False
+
     # Only applicable to MoE models on KV consumer ranks.
     is_kv_consumer = vllm_config.kv_transfer_config is not None and vllm_config.kv_transfer_config.is_kv_consumer
     if not is_kv_consumer:
