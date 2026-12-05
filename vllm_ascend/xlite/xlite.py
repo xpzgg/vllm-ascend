@@ -38,7 +38,9 @@ from xlite._C import AttnDSA, AttnMetaV2, AttnMHA, AttnMLA, Runtime, ScoringFunc
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.attention.utils import has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import AscendRotaryEmbedding
+from vllm_ascend.utils import get_pcp_profile_num_tokens
 from vllm_ascend.xlite.utils import (
     _DUMMY_TENSOR,
     WeightGetterConfig,
@@ -644,6 +646,20 @@ class DeepseekV32XliteModel(DeepseekV3XliteModel):
         xlite_config.index_rope_interleaved = getattr(hf_config, "indexer_rope_interleave", False)
         index_types: list[str] = list(map(lambda x: str(x).lower(), getattr(hf_config, "indexer_types", []) or []))
         xlite_config.index_full_mask = list(map(lambda x: x.startswith("full"), index_types))[: xlite_config.n_layers]
+        xlite_config.pcp_size = self.vllm_config.parallel_config.prefill_context_parallel_size
+        if xlite_config.pcp_size > 1 and self.full_mode:
+            # Size xlite's pool for the runner's local PCP budget, including
+            # replicated decode, dual-chunk padding and prefill graph capacity.
+            max_m = get_pcp_profile_num_tokens(
+                self.vllm_config,
+                self.vllm_config.scheduler_config.max_num_batched_tokens,
+                xlite_config.max_batch_size,
+            )
+            tp_size = xlite_config.def_tp_size
+            xlite_config.max_m = (max_m + tp_size - 1) // tp_size * tp_size
+        xlite_config.enable_pcp_embedding_lmhead_weight_sharding = (
+            get_ascend_config().enable_pcp_embedding_lmhead_weight_sharding
+        )
 
     def _build_model(self) -> None:
         super()._build_model()
@@ -762,6 +778,9 @@ class XliteWrapper:
             moe_tp_size=xlite_config.moe_tp_size,
             moe_ep_size=xlite_config.moe_ep_size,
         )
+        self.pcp_size = xlite_config.pcp_size
+        if self.pcp_size > 1:
+            self.xlite_rt.configure_pcp(self.pcp_size)
         # The xlite token budget: batches with more tokens (max across DP ranks) are routed to the native runnable.
         self.max_tokens = xlite_config.max_m
         self.hidden_states = torch.empty(
@@ -885,6 +904,9 @@ class XliteWrapper:
                 num_tokens = dp_metadata.num_tokens_across_dp_cpu.max().item()
             else:
                 num_tokens = common.num_actual_tokens
+        if self.pcp_size > 1:
+            # All PCP peers must select the same backend, including empty ranks.
+            num_tokens = max(num_tokens, common.pcp_context.local_num_tokens)
         if num_tokens > self.max_tokens:
             if self.full_mode:
                 logger.warning_once(
@@ -906,8 +928,12 @@ class XliteWrapper:
         num_actual_tokens = common.num_actual_tokens
         # Rows handed to xlite: the true token count, or exactly one token for a DP dummy batch.
         num_forward_tokens = 1 if self._is_dummy_batch else num_actual_tokens
+        if self.pcp_size > 1:
+            # Keep the manager's common width, including empty PCP ranks. The
+            # actual query lengths still delimit all attention/cache work.
+            num_forward_tokens = common.pcp_context.local_num_tokens
 
-        if self._is_dummy_batch:
+        if self._is_dummy_batch and self.pcp_size == 1:
             xlite_attn_metadata = self._dummy_attn_metadata
         else:
             num_reqs = common.num_reqs
@@ -927,6 +953,12 @@ class XliteWrapper:
             xlite_attn_metadata.positions = positions
             xlite_attn_metadata.slot_mapping = [common.slot_mapping]
             xlite_attn_metadata.block_tables = [common.block_table_tensor]
+            if self.pcp_size > 1:
+                xlite_attn_metadata.pcp_token_capacity = common.pcp_context.local_num_tokens
+                xlite_attn_metadata.pcp_replicated_batch = (
+                    not self.adapter_xlite_model.vllm_config.parallel_config.pcp_shard_decode_requests
+                    and not has_requests_to_run_as_prefill(common.pcp_context.global_batch)
+                )
 
         # under DP, `num_tokens` is the max number of tokens across all DP ranks for data alignment
         h = self.hidden_states[:num_tokens]
